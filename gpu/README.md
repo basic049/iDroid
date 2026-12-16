@@ -201,8 +201,10 @@ clears what was shown, recording the present mutex and the posted present 0
 (`state=none`, result 0, nonzero `seq` when something was shown). A swap or present
 whose display shows nothing falls back to the same clear with a different result:
 it records the lock and either the posted present 0 (nonzero `seq`) or, when nothing
-was shown, no post (`seq` 0), and reports the request's IOReturn status. A clear has
-no copy wait, so its Notified stamp is 0.
+was shown, no post (`seq` 0). An individual present reports the request's IOReturn
+status; a combined swap reports its SwapResult for the swap (a hidden display's
+result is the one `present` returned). A clear has no copy wait, so its Notified
+stamp is 0.
 
 The seven `ns` values use CLOCK_MONOTONIC, in this order:
 
@@ -231,7 +233,7 @@ Keep the diagnostic window short, then remove the option so the next host boot
 is back to its defaults. For the app (its `files/` directory):
 
 ```sh
-adb shell "run-as dev.idroid.panel sh -c 'cp files/gpu-host.args files/gpu-host.args.before 2>/dev/null || :; printf \"%s\\n\" --trace-frames -v >> files/gpu-host.args'"
+adb shell "run-as dev.idroid.panel sh -c 'cp files/gpu-host.args files/gpu-host.args.before 2>/dev/null || :; if [ -s files/gpu-host.args ] && [ \"$(tail -c 1 files/gpu-host.args)\" != \"\" ]; then echo >> files/gpu-host.args; fi; echo --trace-frames >> files/gpu-host.args; echo -v >> files/gpu-host.args'"
 # Restart the app so its host takes the new arguments, then:
 #  - animation: swipe or open/close an app so swaps run;
 #  - blanking or backgrounding: the app hides its display; the requests record
