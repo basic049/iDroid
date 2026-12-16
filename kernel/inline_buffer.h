@@ -31,9 +31,9 @@ class InlineBuffer {
     size_ = n;
   }
   void assign(const T* p, size_t n) {
-    if (n > N) heap_.resize(n);
+    if (n > N) heap_.assign(p, p + n);
+    else if (n) std::copy_n(p, n, stack_.data());
     size_ = n;
-    if (n) std::copy_n(p, n, data());
   }
   T* data() { return size_ > N ? heap_.data() : stack_.data(); }
   size_t size() const { return size_; }

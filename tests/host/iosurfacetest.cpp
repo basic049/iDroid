@@ -1826,16 +1826,17 @@ int main() {
           ok &= iosurface::method(4, {previous}, "", nullptr, out, looked) ==
                 static_cast<int32_t>(0xe00002f0);
         if (!i) {
+          // Fork reset keeps live local mappings and the shared id index.
           iosurface::reset_after_fork();
           iosurface::finish_fork_cleanup();
         }
         ok &= iosurface::method(4, {id}, "", nullptr, out, looked) == 0;
         const uint64_t rel[6] = {id};
-        iosurface::trap(5, rel);  // lookup reference
-        if (!i) iosurface::port_gone(id);  // original mapping was discarded by fork reset
-        else iosurface::trap(5, rel);      // creation reference
+        ok &= iosurface::trap(5, rel) == 0;  // lookup reference
+        ok &= iosurface::trap(5, rel) == 0;  // creation reference, retained across fork reset
+        ok &= iosurface::trap(4, rel) == static_cast<uint32_t>(0xe00002f0);
         ok &= iosurface::method(4, {id}, "", nullptr, out, looked) ==
-              static_cast<int32_t>(0xe00002f0);
+                static_cast<int32_t>(0xe00002f0);
         previous = id;
       }
       check(ok, "128 slot reuses reject stale ids; fork reset keeps the live shared index");
