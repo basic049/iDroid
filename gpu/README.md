@@ -514,6 +514,10 @@ failed calls. The counts line also exports `rt-shared-flush-ns` and
 `rt-shared-invalidate-ns`. Difference samples from the same runtime device to measure
 an interval. The times are wall-clock durations inside the Vulkan calls, including
 driver waits; they do not measure CPU work or locks around the calls.
+These two count exports are enabled in ordinary builds: each reims metrics fold
+processes two more cumulative values and adds their positive rises to the counts.
+They reuse runtime timings already collected and add no clock reads or Vulkan
+calls. With `--trace`, each `rtmetrics` event also serializes the seven extra values.
 
 A diagnostic library built with `--features reims-vgpu-vulkan/coherence-trace` also
 writes `m2v-coherence` stderr records before and after each settle. `at_ns` uses
@@ -523,8 +527,9 @@ names its site. `raw_ranges/raw_bytes` describe source declarations, including r
 `union_ranges/union_bytes` describe the mapped ranges submitted to Vulkan. The
 after record includes `flush_ns/invalidate_ns` and per-call failure flags. Empty
 settles report zeros. Provenance survives intermediate unions and duplicate
-elimination. The default build carries no provenance fields or extra traversal;
-the diagnostic feature adds storage and synchronous log I/O, so use it to inspect
+elimination. With this feature off, the runtime carries no provenance fields or
+extra range traversal; this does not remove the two ordinary reims count exports.
+The diagnostic feature adds storage and synchronous log I/O, so use it to inspect
 range amplification and overlap, then measure performance with it off.
 
 `logicOp` and `dualSrcBlend` are optional too in iDroid's metal2vulkan profile. A driver
