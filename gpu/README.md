@@ -201,9 +201,10 @@ clears what was shown, recording the present mutex and the posted present 0
 (`state=none`, result 0, nonzero `seq` when something was shown). A swap or present
 whose display shows nothing falls back to the same clear and records the lock plus
 the posted present 0 (nonzero `seq`) or, when nothing was shown, no post (`seq` 0).
-Its `result` is the request's own status: an individual present's IOReturn, or a
-combined swap's SwapResult (`0x5` Released, otherwise the swap's failure result). A
-clear has no copy wait, so its Notified stamp is 0.
+Its `result` is the request's own status: an individual present reports
+kIOReturnUnsupported (0xe00002c7), and a combined swap reports SwapResult::Panel (0x2,
+the host declined the picture); only a successful release reports 0x5. A clear has no
+copy wait, so its Notified stamp is 0.
 
 The seven `ns` values use CLOCK_MONOTONIC, in this order:
 
@@ -234,7 +235,11 @@ is back to its defaults. For the app (its `files/` directory):
 ```sh
 adb shell -T "run-as dev.idroid.panel sh" <<'EOF'
 set -e
-test ! -e files/gpu-host.args.before || cp files/gpu-host.args files/gpu-host.args.before
+if [ -e files/gpu-host.args.before ]; then
+  echo 'files/gpu-host.args.before already exists; restore it first' >&2
+  exit 1
+fi
+if [ -e files/gpu-host.args ]; then cp files/gpu-host.args files/gpu-host.args.before; fi
 if [ -s files/gpu-host.args ] && [ -n "$(tr -d '\n' < files/gpu-host.args)" ] && [ "$(tail -c 1 files/gpu-host.args)" != "" ]; then
   printf '\n' >> files/gpu-host.args
 fi
