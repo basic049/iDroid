@@ -196,10 +196,13 @@ control-ring present `seq`. Reused surface IDs do not identify a frame; use
 reports wait and release as 0:0. `result` is `gpulink::SwapResult` for a swap,
 or the IOReturn status for an individual present.
 
-Clearing the display (an individual present of surface 0, or a hidden display) records
-the present mutex and the posted present 0 as well: `state=none`, result 0, and a
-nonzero `seq` when the clear was posted. A clear has no copy wait, so its Notified
-stamp is 0; a clear that finds nothing shown records the lock and no post.
+Clearing the display: an individual present of surface 0 hides the app's layer and
+clears what was shown, recording the present mutex and the posted present 0
+(`state=none`, result 0, nonzero `seq` when something was shown). A swap or present
+whose display shows nothing falls back to the same clear with a different result:
+it records the lock and either the posted present 0 (nonzero `seq`) or, when nothing
+was shown, no post (`seq` 0), and reports the request's IOReturn status. A clear has
+no copy wait, so its Notified stamp is 0.
 
 The seven `ns` values use CLOCK_MONOTONIC, in this order:
 
@@ -228,12 +231,14 @@ Keep the diagnostic window short, then remove the option so the next host boot
 is back to its defaults. For the app (its `files/` directory):
 
 ```sh
-adb shell "run-as dev.idroid.panel sh -c 'echo --trace-frames > files/gpu-host.args; echo -v >> files/gpu-host.args'"
+adb shell "run-as dev.idroid.panel sh -c 'cp files/gpu-host.args files/gpu-host.args.before 2>/dev/null || :; printf \"%s\\n\" --trace-frames -v >> files/gpu-host.args'"
 # Restart the app so its host takes the new arguments, then:
 #  - animation: swipe or open/close an app so swaps run;
-#  - blanking or backgrounding: the guest clears the display with surface 0.
+#  - blanking or backgrounding: the app hides its display; the requests record
+#    state=none (an explicit clear is surface 0 with result 0; a hidden-display
+#    fallback carries the request's IOReturn result).
 adb shell run-as dev.idroid.panel cat files/gpu-host.log > gpu-host-trace.log
-adb shell run-as dev.idroid.panel rm files/gpu-host.args
+adb shell "run-as dev.idroid.panel sh -c 'if [ -e files/gpu-host.args.before ]; then mv files/gpu-host.args.before files/gpu-host.args; else rm -f files/gpu-host.args; fi'"
 ```
 
 For a development boot, use `HOST_FLAGS='--trace-frames -v' scripts/boot-gpu.sh`
@@ -241,9 +246,11 @@ and collect `/data/local/tmp/idroid-gpu/host.log` instead. The app's host log is
 `files/gpu-host.log`; `-v` is optional and only adds the existing summaries.
 
 Animation produces `op=swap ... state=drawn result=0x5` lines (and individual
-pictures `op=present ... state=drawn result=0`). Clearing the display produces
+pictures `op=present ... state=drawn result=0`). An explicit clear produces
 `op=present surface=0 ... state=none result=0` with nonzero Locked and Posted
-stamps, whose `seq` names the present 0 posted to the control ring. After removing
+stamps, whose `seq` names the present 0 posted to the control ring. A swap or
+present whose display shows nothing appears as `state=none` with the request's
+IOReturn result (for example `0xe00002c7`) and `seq` 0 when nothing was shown. After removing
 `files/gpu-host.args` and restarting (or booting with `HOST_FLAGS=-v`), the same
 actions produce no `frame:` lines: `grep -c 'frame: ' gpu-host-trace.log` is 0
 while the host's ordinary lines remain.
