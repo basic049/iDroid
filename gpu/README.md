@@ -507,6 +507,26 @@ can read through an address outside its bindings declares the block with
 and also invalidates the block on completion. Declaring a heap alone costs no cache
 maintenance. Bound buffers and textures still name their own ranges.
 
+For coherence diagnostics, `gpu-host --trace` appends seven cumulative values to
+each `rtmetrics` event, after its original 18 values: flush nanoseconds, invalidate
+nanoseconds, flush calls, flushed bytes, invalidate calls, invalidated bytes and
+failed calls. The counts line also exports `rt-shared-flush-ns` and
+`rt-shared-invalidate-ns`. Difference samples from the same runtime device to measure
+an interval. The times are wall-clock durations inside the Vulkan calls, including
+driver waits; they do not measure CPU work or locks around the calls.
+
+A diagnostic library built with `--features reims-vgpu-vulkan/coherence-trace` also
+writes `m2v-coherence` stderr records before and after each settle. `at_ns` uses
+the runtime host clock; `id` pairs that settle's records across threads and `point`
+names its site. `raw_ranges/raw_bytes` describe source declarations, including repetitions;
+`atom_ranges/atom_bytes` describe them after non-coherent atom alignment; and
+`union_ranges/union_bytes` describe the mapped ranges submitted to Vulkan. The
+after record includes `flush_ns/invalidate_ns` and per-call failure flags. Empty
+settles report zeros. Provenance survives intermediate unions and duplicate
+elimination. The default build carries no provenance fields or extra traversal;
+the diagnostic feature adds storage and synchronous log I/O, so use it to inspect
+range amplification and overlap, then measure performance with it off.
+
 `logicOp` and `dualSrcBlend` are optional too in iDroid's metal2vulkan profile. A driver
 without them (Mali-G720 and Immortalis-G925 report neither) is above the floor where it meets
 the rest of it: the translator still takes `Copy` and `NoOp` without a logic operation, and
