@@ -7,6 +7,9 @@ drivers). For build instructions, architecture overview, and test commands, see
 
 ## Documents
 
+- [Command-buffer walk diagnostics](command-buffer-walk-trace.md) — enabling the default-off
+  `reims-vgpu/walk-trace` feature, its phase and eligibility records in `REIMS_VGPU_TRACE`,
+  and how to interpret nested timings without changing command-buffer scheduling.
 - [Where the frame threads run: the host's CPU placement](soc-cpu-placement.md) — how `gpu-host`
   reads a heterogeneous CPU's clusters from its `cpufreq` policies, which threads it places and
   how often it looks, what a Snapdragon 8s Gen 4 (SM8735) gives, and the log lines that say

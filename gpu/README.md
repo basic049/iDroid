@@ -329,6 +329,12 @@ on its own, `h` in a heap, `b` over a buffer, `l` linear over one, `i` an IOSurf
 library's own diagnostics in a working copy. In the app both go in `files/gpu-host.args`,
 one per line, which replaces the host's `-v` for that boot.
 
+An optional library build with `reims-vgpu/walk-trace` adds command-buffer walk phases,
+parallel-walk gates, name-prescan counts and first rejection reasons to `REIMS_VGPU_TRACE`.
+The feature is off by default: ordinary builds add no probe state, counters or clock reads.
+See [command-buffer walk diagnostics](../docs/gpu/command-buffer-walk-trace.md) for the
+build command, trace schema and the nesting and observer-cost limits.
+
 ## Finding out what happens
 
 - `adb shell kill -USR1 $(adb shell cat /data/local/tmp/idroid-gpu/host.pid)`: the host's

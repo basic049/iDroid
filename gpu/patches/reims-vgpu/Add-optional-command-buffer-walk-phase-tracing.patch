@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: basic049 <198170029+basic049@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:55:09 +0800
+Subject: [PATCH] Add optional command-buffer walk phase tracing
+
+Attribute command-buffer preparation, range walking, render hints and
+finalization through the existing trace writer. Emit eligibility and name
+prescan counters without scanning the stream again. Compile the probe out
+unless the walk-trace diagnostic feature is selected.
+
+Source: f45879e5c794d4217f328612b9c76625290b19ae
+Keep its code unchanged; normalize the subject for git-am round trips.
+
+Upstream-Status: Pending
+Signed-off-by: basic049 <198170029+basic049@users.noreply.github.com>
+---
+ crates/reims-vgpu/Cargo.toml                  |   2 +
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 184 +++++++++++++++++-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |   9 +
+ 3 files changed, 185 insertions(+), 10 deletions(-)
+
+diff --git a/crates/reims-vgpu/Cargo.toml b/crates/reims-vgpu/Cargo.toml
+index cd1c242cd4b6472843f94897b91df50392c7e72a..bc10b72610e9600b084df1cabbb9671b6ae88fe5 100644
+--- a/crates/reims-vgpu/Cargo.toml
++++ b/crates/reims-vgpu/Cargo.toml
+@@ -19,6 +19,8 @@ testkit = ["reims-vgpu-vulkan/testkit", "reims-vgpu-video/testkit"]
+ # Kept for the builds that name it (`--features vulkan`): the Vulkan platform is the library's only
+ # one, everywhere, so the feature changes nothing.
+ vulkan = []
++# Default-off timing and eligibility diagnostics through REIMS_VGPU_TRACE.
++walk-trace = []
+ 
+ [dependencies]
+ reims-vgpu-window.workspace = true
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 54d9324e3b5992dfb76ca6ea9ad8c66a63754c99..1261e65e58b9b33d796e69fcb4c13a624e836fe7 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -153,7 +153,7 @@ use reims_vgpu_vulkan::core::platform::compute::{ComputeCmd, ComputeEncoder};
+ use reims_vgpu_vulkan::core::platform::descriptor::RenderPassDescriptor;
+ use reims_vgpu_vulkan::core::platform::device::GpuDevice;
+ use reims_vgpu_vulkan::core::platform::event::{EventRef, SharedEvent as _};
+-use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, MonoTime};
++use reims_vgpu_vulkan::core::platform::os::clock::{Clock, MonoTime};
+ use reims_vgpu_vulkan::core::platform::render::{RenderCmd, RenderEncoder, VertexDraw};
+ use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
+ use reims_vgpu_vulkan::core::platform::types::{ClearColor, MtlSamplePosition};
+@@ -202,6 +202,55 @@ const NAMES_READ: usize = 1024;
+ /// to look at one again: a draw names the pipeline and buffers the draw before it named.
+ const NAMES_RECENT: usize = 8;
+ 
++/// A default-off phase timer. No clock is read unless the ordinary trace is on.
++/// cbphase: queue, seqno, phase (0 eligibility, 1 setup, 2 range, 3 final commit,
++/// 4 render hints, 5 name prescan, 6 finalization), op bytes, elapsed ns. Ranges include serial
++/// part commits; parallel ranges overlap and must not be summed as wall time.
++#[cfg(feature = "walk-trace")]
++struct WalkProbe<'a, C: Clock> {
++    clock: &'a C,
++    began: Option<MonoTime>,
++    id: (u64, u64),
++    phase: u64,
++    bytes: usize,
++}
++
++#[cfg(feature = "walk-trace")]
++impl<'a, C: Clock> WalkProbe<'a, C> {
++    fn new(clock: &'a C, id: (u64, u64), phase: u64, bytes: usize) -> Self {
++        Self {
++            clock,
++            began: reims_vgpu_vulkan::core::trace::on().then(|| clock.now_mono()),
++            id,
++            phase,
++            bytes,
++        }
++    }
++}
++
++#[cfg(feature = "walk-trace")]
++impl<C: Clock> Drop for WalkProbe<'_, C> {
++    fn drop(&mut self) {
++        if let Some(began) = self.began {
++            let ns = self
++                .clock
++                .now_mono()
++                .saturating_duration_since(began)
++                .as_nanos();
++            reims_vgpu_vulkan::core::trace::event(
++                "cbphase",
++                &[
++                    self.id.0,
++                    self.id.1,
++                    self.phase,
++                    self.bytes as u64,
++                    ns.min(u64::MAX as u128) as u64,
++                ],
++            );
++        }
++    }
++}
++
+ /// `MTLRenderStageFragment`: a render encoder's update of the writers' fence covers its fragment
+ /// stage and every stage before it, its render targets' writes among them.
+ const RENDER_STAGE_FRAGMENT: u64 = 0x2;
+@@ -2497,6 +2546,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+         // Its video ops' waits on the CPU wait for no copy of a cache asked after its begin
+         // ([`Self::wait_for_cache`]).
+         self.walk_counted.set(counted);
++        #[cfg(feature = "walk-trace")]
++        self.walk_probe_id.set((queue_obj_id, seqno));
+         let Some(ops) = read::<RgfxCommandBuffer>(message).and_then(|m| ops_of(message, &m)) else {
+             return Ok(Err(DecodeError::Malformed));
+         };
+@@ -2522,6 +2573,13 @@ impl<P: Platform> GraphicsDecoder<P> {
+         // A structural malformation in the stream stops the walk and is reported;
+         // everything else faults the exec and propagates.
+         let mut events = EventOps::default();
++        #[cfg(feature = "walk-trace")]
++        let eligibility_probe = WalkProbe::new(
++            self.shared.platform.clock(),
++            (queue_obj_id, seqno),
++            0,
++            ops.len(),
++        );
+         if ordered {
+             self.wait_turn();
+         }
+@@ -2559,6 +2617,31 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 (room + 1).min(most)
+             })
+             .and_then(|most| deal(ops, self.deal_min_bytes(), self.deal_chunk_bytes(), most));
++        #[cfg(feature = "walk-trace")]
++        {
++            drop(eligibility_probe);
++            // cbgate: queue, seqno, ordered(video), held, behind-held, has-context,
++            // can-split, can-deal, outstanding, in-flight.
++            reims_vgpu_vulkan::core::trace::event(
++                "cbgate",
++                &[
++                    queue_obj_id,
++                    seqno,
++                    u64::from(ordered),
++                    u64::from(held.is_some()),
++                    u64::from(behind),
++                    u64::from(self.context.is_some()),
++                    u64::from(split.is_some()),
++                    u64::from(cuts.is_some()),
++                    split
++                        .as_ref()
++                        .map_or(0, |s| s.out.load(Ordering::Acquire) as u64),
++                    split
++                        .as_ref()
++                        .map_or(0, |s| s.in_flight.load(Ordering::Acquire) as u64),
++                ],
++            );
++        }
+         let walked = match cuts {
+             Some(cuts) => self.walk_dealt(
+                 ops,
+@@ -2570,6 +2653,15 @@ impl<P: Platform> GraphicsDecoder<P> {
+             )?,
+             None => self.walk_ops(ops, &mut cb, &mut events, &mut split)?,
+         };
++        #[cfg(feature = "walk-trace")]
++        let finalization_probe = WalkProbe::new(
++            self.shared.platform.clock(),
++            self.walk_probe_id.get(),
++            6,
++            ops.len(),
++        );
++        // The remainder includes cache reconciliation, ordering waits and the final commit.
++        // Its phase 3 is nested; subtract that to isolate the surrounding work.
+         // Its decodes that land by the host's own work, kept from now, before its commit raises
+         // its queue's mark, for the buffers of other queues that come after it
+         // ([`super::surface_order`], "A buffer named after a decode whose planes are not yet said
+@@ -2667,6 +2759,13 @@ impl<P: Platform> GraphicsDecoder<P> {
+         self.failed.take().max(failure).fail::<P>(&cb);
+         self.name_firsts();
+         let commit = || {
++            #[cfg(feature = "walk-trace")]
++            let _probe = WalkProbe::new(
++                self.shared.platform.clock(),
++                self.walk_probe_id.get(),
++                3,
++                ops.len(),
++            );
+             if let Some(submission) = submission {
+                 cb.add_submission_handler(ON, submission)?;
+             }
+@@ -2717,6 +2816,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+             }
+             None => commit()?,
+         }
++        #[cfg(feature = "walk-trace")]
++        drop(finalization_probe);
+         // Committed: a buffer behind it in the commit order goes on, and so does its context's
+         // next commit and its range messages held while its parts were out; so does one sent
+         // after an ask's record ([`Askable`]).
+@@ -3542,6 +3643,13 @@ impl<P: Platform> GraphicsDecoder<P> {
+     /// walked in: finds the names of its op stream `ops` ([`Self::find_named`]), and forgets
+     /// what an earlier walk on the handle noted of laid-out device caches.
+     fn walk_begins(&self, ops: &[u8]) {
++        #[cfg(feature = "walk-trace")]
++        let _probe = WalkProbe::new(
++            self.shared.platform.clock(),
++            self.walk_probe_id.get(),
++            1,
++            ops.len(),
++        );
+         #[cfg(test)]
+         (self.shared.walks_begun).fetch_add(1, Ordering::Relaxed);
+         self.find_named(ops);
+@@ -3570,6 +3678,13 @@ impl<P: Platform> GraphicsDecoder<P> {
+         split: &mut Option<Splitting>,
+     ) -> RaiseResult<Result<(), DecodeError>> {
+         // The rt platform's boot diagnostics total a refused draw by its process.
++        #[cfg(feature = "walk-trace")]
++        let _probe = WalkProbe::new(
++            self.shared.platform.clock(),
++            self.walk_probe_id.get(),
++            2,
++            ops.len(),
++        );
+         reims_vgpu_vulkan::rt_platform::diag::walk_context(self.context);
+         let mut encoder: Option<OpenEncoder<P>> = None;
+         let walked = refusing(|| self.walk(ops, cb, &mut encoder, events, split));
+@@ -4079,6 +4194,13 @@ impl<P: Platform> GraphicsDecoder<P> {
+     ///
+     /// [`View::find_all`]: super::tables::View::find_all
+     fn find_named(&self, ops: &[u8]) {
++        #[cfg(feature = "walk-trace")]
++        let _probe = WalkProbe::new(
++            self.shared.platform.clock(),
++            self.walk_probe_id.get(),
++            5,
++            ops.len(),
++        );
+         let Some(context) = self.context else {
+             return;
+         };
+@@ -4108,6 +4230,23 @@ impl<P: Platform> GraphicsDecoder<P> {
+             looked < NAMES_AT_ONCE && read < NAMES_READ
+         });
+         view.find_all(ids[..n].iter().copied());
++        #[cfg(feature = "walk-trace")]
++        {
++            // cbnames: queue, seqno, names read, newly looked up, recent misses,
++            // batches (including the last, possibly empty batch).
++            let (queue, seqno) = self.walk_probe_id.get();
++            reims_vgpu_vulkan::core::trace::event(
++                "cbnames",
++                &[
++                    queue,
++                    seqno,
++                    read as u64,
++                    looked as u64,
++                    kept as u64,
++                    (looked / FOUND_A_HOLD + 1) as u64,
++                ],
++            );
++        }
+     }
+ 
+     /// The platform's answer to the writers' fence update the walk added at a guest encoder's end
+@@ -4539,13 +4678,22 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     }
+                     built => built?,
+                 };
+-                let hints = render_pass_hints(rest, |id| {
+-                    use reims_vgpu_vulkan::core::platform::resource::RenderPipeline as _;
+-                    self.get_render_pipeline(id)
+-                        .ok()
+-                        .flatten()
+-                        .is_some_and(|p| p.uses_own_inputs())
+-                });
++                let hints = {
++                    #[cfg(feature = "walk-trace")]
++                    let _probe = WalkProbe::new(
++                        self.shared.platform.clock(),
++                        self.walk_probe_id.get(),
++                        4,
++                        rest.len(),
++                    );
++                    render_pass_hints(rest, |id| {
++                        use reims_vgpu_vulkan::core::platform::resource::RenderPipeline as _;
++                        self.get_render_pipeline(id)
++                            .ok()
++                            .flatten()
++                            .is_some_and(|p| p.uses_own_inputs())
++                    })
++                };
+                 if let Some(hint) = hints.render_area {
+                     pass.set_render_area_hint(hint);
+                 }
+@@ -5196,6 +5344,8 @@ const DEALT_BEHIND_WORK: usize = 2;
+ /// is not read.
+ fn deal(ops: &[u8], min_bytes: usize, chunk_bytes: usize, most: usize) -> Option<Vec<usize>> {
+     if ops.len() < min_bytes || most < 2 {
++        #[cfg(feature = "walk-trace")]
++        reims_vgpu_vulkan::core::trace::event("cbdeny", &[0, ops.len() as u64, most as u64]);
+         return None;
+     }
+     let each = chunk_bytes.max(ops.len() / most);
+@@ -5209,6 +5359,8 @@ fn deal(ops: &[u8], min_bytes: usize, chunk_bytes: usize, most: usize) -> Option
+             RGFX_OP_ENCODER_BEGIN_RENDER => {
+                 let pass = read::<RgfxRenderPassDesc>(body)?;
+                 if pass.flags & RGFX_PASS_FLAG_RATE_MAP != 0 {
++                    #[cfg(feature = "walk-trace")]
++                    reims_vgpu_vulkan::core::trace::event("cbdeny", &[1, at as u64, tag as u64]);
+                     return None;
+                 }
+                 encoders += 1;
+@@ -5239,15 +5391,27 @@ fn deal(ops: &[u8], min_bytes: usize, chunk_bytes: usize, most: usize) -> Option
+             | RGFX_OP_RENDER_USE_RESOURCES_STAGES
+             | RGFX_OP_BLIT_COPY_INDIRECT_COMMAND_BUFFER
+             | RGFX_OP_BLIT_OPTIMIZE_INDIRECT_COMMAND_BUFFER
+-            | RGFX_OP_BLIT_RESET_COMMANDS_IN_BUFFER => return None,
++            | RGFX_OP_BLIT_RESET_COMMANDS_IN_BUFFER => {
++                #[cfg(feature = "walk-trace")]
++                reims_vgpu_vulkan::core::trace::event("cbdeny", &[2, at as u64, tag as u64]);
++                return None;
++            }
+             tag if matches!(op_group(tag), RGFX_OP_GROUP_RENDER | RGFX_OP_GROUP_BLIT) => {}
+-            _ => return None,
++            _ => {
++                #[cfg(feature = "walk-trace")]
++                reims_vgpu_vulkan::core::trace::event("cbdeny", &[3, at as u64, tag as u64]);
++                return None;
++            }
+         }
+         at += len;
+     }
+     // The last chunk holds an encoder: a cut after the last one would leave it only the framing
+     // ops after it, no work.
+     cuts.retain(|&cut| cut <= last_begin);
++    #[cfg(feature = "walk-trace")]
++    if cuts.is_empty() || encoders < DEAL_MIN_ENCODERS {
++        reims_vgpu_vulkan::core::trace::event("cbdeny", &[4, cuts.len() as u64, encoders as u64]);
++    }
+     (!cuts.is_empty() && encoders >= DEAL_MIN_ENCODERS).then_some(cuts)
+ }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 9b849975334f3bf7476a7bf2a8ecd76fbae19981..9c929baa68ea18d3020fb83f1376a59321117ea9 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -1658,6 +1658,9 @@ pub struct GraphicsDecoder<P: Platform> {
+     /// the host's video's waits on the CPU tell apart from the other queues
+     /// ([`Self::wait_for_cache`]).
+     walk_queue: Cell<u64>,
++    /// Queue and sequence of timing probes, including a helper twin.
++    #[cfg(feature = "walk-trace")]
++    walk_probe_id: Cell<(u64, u64)>,
+     /// Whether the command buffer being begun or walked holds a video op, from its begin's parse;
+     /// false between messages: what its queue's prepared mark takes ([`Self::note_prepared`]).
+     walks_video: Cell<bool>,
+@@ -2015,6 +2018,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+             turn: RefCell::new(None),
+             posted_at_doorbell: Cell::new(false),
+             walk_queue: Cell::new(0),
++            #[cfg(feature = "walk-trace")]
++            walk_probe_id: Cell::new((0, 0)),
+             walks_video: Cell::new(false),
+             walk_counted: Cell::new(u64::MAX),
+             scheduled_at_doorbell: Cell::new(false),
+@@ -2051,6 +2056,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+     pub(crate) fn twin(&self) -> Self {
+         let twin = GraphicsDecoder::on(Arc::clone(&self.shared), self.context, self.sinks.clone());
+         *twin.views.borrow_mut() = self.views.borrow().iter().map(View::twin).collect();
++        #[cfg(feature = "walk-trace")]
++        twin.walk_probe_id.set(self.walk_probe_id.get());
+         twin
+     }
+ 
+@@ -2082,6 +2089,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+         self.turn.get_mut().take();
+         self.posted_at_doorbell.set(false);
+         self.walk_queue.set(0);
++        #[cfg(feature = "walk-trace")]
++        self.walk_probe_id.set((0, 0));
+         self.walks_video.set(false);
+         self.walk_counted.set(u64::MAX);
+         self.scheduled_at_doorbell.set(false);
