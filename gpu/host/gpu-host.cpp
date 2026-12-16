@@ -612,9 +612,12 @@ class Host {
                 return display_signal(rq.in[6], rq.in[7]) == kIOReturnSuccess;
               });
           rp.out[0] = static_cast<uint64_t>(result);
-          if (g_verbose && result == gpulink::SwapResult::Released)
-            swaps.note(start, ready, copied_at, trace_now_ms());
+          // Read -v's end before any log write and finish the frame trace before the -v
+          // summary, so neither log's formatting is charged to a release interval.
+          const double end = g_verbose && result == gpulink::SwapResult::Released ? trace_now_ms() : 0;
           if (frame) frame->finish(static_cast<uint64_t>(result));
+          if (g_verbose && result == gpulink::SwapResult::Released)
+            swaps.note(start, ready, copied_at, end);
           break;
         }
         case gpulink::kPresent: {
@@ -3407,20 +3410,17 @@ class Host {
     if (surface == 0 || !display_out_->showing()) {
       // None: the app's layer hides too, so the panel link's pictures show under it.
       if (surface == 0) display_out_->hide();
-      present_none(surface == 0 ? nullptr : "the app shows nothing");
+      present_none(surface == 0 ? nullptr : "the app shows nothing", 0, frame);
       return surface == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     std::unique_lock<std::mutex> hold(present_lock_);
-    if (frame) frame->mark(FrameTrace::Locked);
+    PresentStage stage(frame);
+    stage.locked();
     if (surface == refused_surface_) return kIOReturnUnsupported;
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
     display_out_->note_presented();
-    const uint64_t seqno = post_present(surface);
-    if (frame) {
-      frame->seqno = seqno;
-      frame->mark(FrameTrace::Posted);
-    }
+    const uint64_t seqno = stage.posted(post_present(surface));
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
                            [&] { return pending->second != CopyState::kPending; });
@@ -3457,14 +3457,16 @@ class Host {
   }
 
   // The display shows no surface, where it showed one. `why` for the log, null for none.
-  bool present_none(const char* why, uint64_t releasing = 0) {
+  bool present_none(const char* why, uint64_t releasing = 0, FrameTrace* frame = nullptr) {
     std::lock_guard<std::mutex> hold(present_lock_);
+    PresentStage stage(frame);
+    stage.locked();
     if (!shown_surface_) return false;
     // A release can wait on other GPU work. Clearing an unrelated surface
     // before its window copy would lose the last frame until the next swap.
     if (releasing && shown_block_ && releasing != shown_block_) return false;
     if (why) VERBOSE("the display lets go of surface %u: %s", shown_surface_, why);
-    post_present(0);
+    stage.posted(post_present(0));
     return true;
   }
 

@@ -196,15 +196,22 @@ control-ring present `seq`. Reused surface IDs do not identify a frame; use
 reports wait and release as 0:0. `result` is `gpulink::SwapResult` for a swap,
 or the IOReturn status for an individual present.
 
+Clearing the display (an individual present of surface 0, or a hidden display) records
+the present mutex and the posted present 0 as well: `state=none`, result 0, and a
+nonzero `seq` when the clear was posted. A clear has no copy wait, so its Notified
+stamp is 0; a clear that finds nothing shown records the lock and no post.
+
 The seven `ns` values use CLOCK_MONOTONIC, in this order:
 
 1. Request handling started, after validation and placement for its thread.
 2. Producer event wait returned (immediate for an individual present).
-3. The present mutex was acquired.
-4. The present was posted to the control ring.
+3. The present mutex was acquired (for a clear, inside `present_none`).
+4. The present was posted to the control ring (for a clear, present 0).
 5. The copy wait returned and its state was observed, holding the mutex again.
 6. Present returned, including frame hints and periodic thread placement.
-7. Request handling finished, including the combined swap's release.
+7. Request handling finished, including the combined swap's release. The -v swap
+   end time and this stamp are both read before either log line is written, so
+   formatting the -v summary is not part of the release interval.
 
 Zero marks a stage that was never reached. Subtract adjacent nonzero stamps for
 producer wait, prechecks/lock contention, post work, window-copy wait, present
@@ -214,6 +221,32 @@ gap from `swap_ns` to the first stamp includes the kernel display queue and IPC.
 `--log frames` retains its existing aggregate and `a+b` format. Pair with the
 command-buffer trace or runtime pass sampling when investigating rendering
 before SwapEnd; this display ledger does not measure walk/begin CPU work.
+
+### Capturing on a device
+
+Keep the diagnostic window short, then remove the option so the next host boot
+is back to its defaults. For the app (its `files/` directory):
+
+```sh
+adb shell "run-as dev.idroid.panel sh -c 'echo --trace-frames > files/gpu-host.args; echo -v >> files/gpu-host.args'"
+# Restart the app so its host takes the new arguments, then:
+#  - animation: swipe or open/close an app so swaps run;
+#  - blanking or backgrounding: the guest clears the display with surface 0.
+adb shell run-as dev.idroid.panel cat files/gpu-host.log > gpu-host-trace.log
+adb shell run-as dev.idroid.panel rm files/gpu-host.args
+```
+
+For a development boot, use `HOST_FLAGS='--trace-frames -v' scripts/boot-gpu.sh`
+and collect `/data/local/tmp/idroid-gpu/host.log` instead. The app's host log is
+`files/gpu-host.log`; `-v` is optional and only adds the existing summaries.
+
+Animation produces `op=swap ... state=drawn result=0x5` lines (and individual
+pictures `op=present ... state=drawn result=0`). Clearing the display produces
+`op=present surface=0 ... state=none result=0` with nonzero Locked and Posted
+stamps, whose `seq` names the present 0 posted to the control ring. After removing
+`files/gpu-host.args` and restarting (or booting with `HOST_FLAGS=-v`), the same
+actions produce no `frame:` lines: `grep -c 'frame: ' gpu-host-trace.log` is 0
+while the host's ordinary lines remain.
 
 ## Tests
 

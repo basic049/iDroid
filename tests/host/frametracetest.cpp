@@ -45,9 +45,9 @@ int main() {
     const auto got = idroid::gpulink::run_swap(
         [&] { trace.mark(FrameTrace::Ready); return c.wait; },
         [&](uint64_t* copied) {
-          trace.mark(FrameTrace::Locked);
-          trace.seqno = 123;
-          trace.mark(FrameTrace::Posted);
+          PresentStage stage(&trace);
+          stage.locked();
+          stage.posted(123);
           trace.mark(FrameTrace::Notified);
           trace.state = !c.present ? "refused" : c.copied ? "drawn" : "pending";
           *copied = c.copied;
@@ -73,6 +73,40 @@ int main() {
     refused.finish(0xe00002c7);
     check(lines.back().find("seq=0 state=none result=0xe00002c7 ns=1,2,3,0,0,4,5") != std::string::npos,
           "early present refusal has no posted sequence or copy wait");
+  }
+  {
+    tick = 0;
+    lines.clear();
+    FrameTrace clear(say, now, "present", 0, 0);
+    clear.mark(FrameTrace::Ready);
+    PresentStage stage(&clear);
+    stage.locked();
+    clear.mark(FrameTrace::Returned);
+    clear.finish(0);
+    check(lines.back().find("seq=0 state=none result=0 ns=1,2,3,0,0,4,5") != std::string::npos,
+          "a clear with nothing shown records its lock and no post");
+  }
+  {
+    tick = 0;
+    lines.clear();
+    FrameTrace clear(say, now, "present", 0, 0);
+    clear.mark(FrameTrace::Ready);
+    PresentStage stage(&clear);
+    stage.locked();
+    check(stage.posted(321) == 321, "a clear returns the posted present sequence");
+    clear.mark(FrameTrace::Returned);
+    clear.finish(0);
+    check(lines.back().find("seq=321 state=none result=0 ns=1,2,3,4,0,5,6") != std::string::npos,
+          "clearing the display records lock and post, with no copy wait");
+    check(lines.back().find("wait=0:0 release=0:0") != std::string::npos,
+          "a clear has no producer wait or release event");
+  }
+  {
+    tick = 100;
+    PresentStage stage(nullptr);
+    stage.locked();
+    stage.posted(9);
+    check(tick == 100, "a present without --trace-frames reads no clock");
   }
   {
     tick = UINT64_MAX - 16;

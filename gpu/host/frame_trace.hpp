@@ -44,3 +44,27 @@ class FrameTrace {
   uint64_t swap_ns_, wait_name_, wait_value_, release_name_, release_value_;
   uint64_t stamps_[Count]{};
 };
+
+// The two stages a present request shares with the display's clear (surface 0):
+// the present mutex is taken, then the present is posted to the control ring.
+// Host::present and Host::present_none record them here, so both paths stamp the
+// same stages in the same order.
+class PresentStage {
+ public:
+  explicit PresentStage(FrameTrace* frame) : frame_(frame) {}
+
+  void locked() {
+    if (frame_) frame_->mark(FrameTrace::Locked);
+  }
+
+  uint64_t posted(uint64_t seqno) {
+    if (frame_) {
+      frame_->seqno = seqno;
+      frame_->mark(FrameTrace::Posted);
+    }
+    return seqno;
+  }
+
+ private:
+  FrameTrace* frame_;
+};
