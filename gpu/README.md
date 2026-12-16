@@ -249,7 +249,7 @@ EOF
 #  - animation: swipe or open/close an app so swaps run;
 #  - blanking or backgrounding: the app hides its display; the requests record
 #    state=none (an explicit clear is surface 0 with result 0; a hidden-display
-#    fallback carries the request's IOReturn result).
+#    fallback reports IOReturn 0xe00002c7 for an individual present, or swap 0x2).
 adb shell run-as dev.idroid.panel cat files/gpu-host.log > gpu-host-trace.log
 adb shell "run-as dev.idroid.panel sh -c 'if [ -e files/gpu-host.args.before ]; then mv files/gpu-host.args.before files/gpu-host.args; else rm -f files/gpu-host.args; fi'"
 ```
@@ -262,8 +262,9 @@ Animation produces `op=swap ... state=drawn result=0x5` lines (and individual
 pictures `op=present ... state=drawn result=0`). An explicit clear produces
 `op=present surface=0 ... state=none result=0` with nonzero Locked and Posted
 stamps, whose `seq` names the present 0 posted to the control ring. A swap or
-present whose display shows nothing appears as `state=none` with the request's
-IOReturn result (for example `0xe00002c7`) and `seq` 0 when nothing was shown. After removing
+present whose display shows nothing appears as `state=none`, with `result` 0x2
+for a swap or 0xe00002c7 for an individual present, and `seq` 0 when nothing was
+shown. After removing
 `files/gpu-host.args` and restarting (or booting with `HOST_FLAGS=-v`), the same
 actions produce no `frame:` lines: `grep -c 'frame: ' gpu-host-trace.log` is 0
 while the host's ordinary lines remain.
