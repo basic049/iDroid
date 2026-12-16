@@ -180,6 +180,41 @@ What the boot switches off, and why, is in `scripts/boot-gpu.sh`: Core Animation
 precompiled pipelines, compressed images and compute blurs (it blurs with render passes),
 the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
 
+## Display timing
+
+Pass `HOST_FLAGS=--trace-frames` to a development boot to log each host display
+request, including timeouts and refused pictures. It is independent of `-v` and
+`--trace`: it adds no command-buffer scan. With the switch off there are no extra
+clock reads, trace allocations or log writes. Use short diagnostic windows and
+measure animation performance again with the switch off.
+
+Each `frame:` line names the request (`swap` or `present`), IOSurface ID, `swap_ns`
+(the kernel's SwapEnd timestamp), wait/release event names and values, and the
+control-ring present `seq`. Reused surface IDs do not identify a frame; use
+`swap_ns` and `seq`. `state` is `drawn`, `refused`, `pending` after a timeout, or
+`none` when no copy was attempted (including a wait that failed). An individual present
+reports wait and release as 0:0. `result` is `gpulink::SwapResult` for a swap,
+or the IOReturn status for an individual present.
+
+The seven `ns` values use CLOCK_MONOTONIC, in this order:
+
+1. Request handling started, after validation and placement for its thread.
+2. Producer event wait returned (immediate for an individual present).
+3. The present mutex was acquired.
+4. The present was posted to the control ring.
+5. The copy wait returned and its state was observed, holding the mutex again.
+6. Present returned, including frame hints and periodic thread placement.
+7. Request handling finished, including the combined swap's release.
+
+Zero marks a stage that was never reached. Subtract adjacent nonzero stamps for
+producer wait, prechecks/lock contention, post work, window-copy wait, present
+cleanup/hints, and release work. The copy interval includes scheduling and mutex
+reacquisition; it is not GPU execution time or physical panel presentation. The
+gap from `swap_ns` to the first stamp includes the kernel display queue and IPC.
+`--log frames` retains its existing aggregate and `a+b` format. Pair with the
+command-buffer trace or runtime pass sampling when investigating rendering
+before SwapEnd; this display ledger does not measure walk/begin CPU work.
+
 ## Tests
 
 ```sh
